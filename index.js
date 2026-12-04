@@ -1,4 +1,5 @@
 import { Presets } from "./rpc.js"
+import { enforceCreatedSessionModel } from "./enforce.js"
 import {
   activeInstructions,
   addPresetModel,
@@ -40,6 +41,47 @@ export default {
     const policyForSession = async (sessionID) => {
       const session = await sessionFor(sessionID)
       return policyFor(directoryOf(session), loadGlobal(), sessionOverride(session))
+    }
+
+    // A session created from the UI (or any caller that omits a model) arrives
+    // with model = null. The runtime then silently uses the app's current
+    // model, which is how GLM-5.4 / MINIMAX-M4 got used outside every preset.
+    if (ctx.event?.subscribe) {
+      const controller = new AbortController()
+      const handled = new Set()
+      void (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+            if (event.type !== "session.created") continue
+            const payload = event.properties ?? event.data ?? event
+            const sessionID = payload?.sessionID || payload?.properties?.sessionID ||
+              payload?.data?.sessionID || payload?.session?.id || payload?.id
+            if (typeof sessionID !== "string" || handled.has(sessionID)) continue
+            // Mark before awaiting: the same event is sometimes delivered
+            // several times in a row, and a second pass would spam the session
+            // with synthetic notes.
+            handled.add(sessionID)
+            try {
+              await enforceCreatedSessionModel({
+                payload,
+                getSession: sessionFor,
+                policyForSession,
+                switchModel: (input) => ctx.session.switchModel(input),
+                // No synthetic note: several OpenCode processes load this
+                // plugin and each would post the same message to the session.
+                notify: async () => {},
+              })
+            } catch (error) {
+              console.error("[model-presets] session.created enforcement failed", error)
+            }
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            console.error("[model-presets] event subscription failed", error)
+          }
+        }
+      })()
+      registrations.push({ dispose: () => controller.abort() })
     }
 
     const setSessionActive = async (sessionID, names, enabled) => {

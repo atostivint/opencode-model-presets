@@ -7,6 +7,7 @@ import {
   activatePreset,
   activeInstructions,
   allowedModels,
+  defaultModelRef,
   assertModelAllowed,
   deactivatePreset,
   explicitModelRef,
@@ -143,6 +144,7 @@ test("explicit delegation model is refused when not allowed", () => {
   assert.doesNotThrow(() => assertModelAllowed(policy, "opencode-go/hy4-flash-free"))
 })
 
+import { enforceCreatedSessionModel } from "./enforce.js"
 import { withSessionOverride } from "./policy.js"
 
 test("session metadata overrides the project preset", () => {
@@ -160,4 +162,107 @@ test("withSessionOverride can remove the override", () => {
   const after = withSessionOverride(before, null)
   assert.equal("modelPresets" in after, false)
   assert.equal(after.other, 1)
+})
+
+const enforcementPolicy = {
+  enabled: true,
+  names: ["gratuit"],
+  presets: [
+    {
+      default: "opencode-go/hy4-flash-free",
+      allow: ["opencode-go/hy4-flash-free", "opencode-go/deepseek-v4.1-flash"],
+    },
+  ],
+}
+
+function enforcementHarness({ session = { id: "ses_new", model: null }, policy = enforcementPolicy } = {}) {
+  const switches = []
+  const notes = []
+  return {
+    switches,
+    notes,
+    run: (payload) =>
+      enforceCreatedSessionModel({
+        payload,
+        getSession: async () => session,
+        policyForSession: async () => policy,
+        switchModel: async (input) => switches.push(input),
+        notify: async (input) => notes.push(input),
+      }),
+  }
+}
+
+test("defaultModelRef picks the first preset default inside allow", () => {
+  const dir = mkdtempSync(join(tmpdir(), "model-presets-"))
+  assert.deepEqual(defaultModelRef(policyFor(dir, global)), {
+    providerID: "opencode-go",
+    id: "hy4-flash-free",
+  })
+})
+
+test("defaultModelRef ignores a default outside allow", () => {
+  const dir = mkdtempSync(join(tmpdir(), "model-presets-"))
+  const bad = {
+    defaultPreset: "gratuit",
+    presets: { gratuit: { default: "opencode-go/glm-5.4", allow: ["opencode-go/hy4-flash-free"] } },
+  }
+  assert.equal(defaultModelRef(policyFor(dir, bad)), null)
+})
+
+test("a session created without a model is switched to the preset default", async () => {
+  const h = enforcementHarness()
+  const result = await h.run({ sessionID: "ses_new" })
+  assert.deepEqual(result, {
+    changed: true,
+    sessionID: "ses_new",
+    model: "opencode-go/hy4-flash-free",
+    previous: null,
+  })
+  assert.deepEqual(h.switches, [
+    { sessionID: "ses_new", model: { providerID: "opencode-go", id: "hy4-flash-free" } },
+  ])
+  assert.match(h.notes[0].text, /sans modèle/)
+})
+
+test("a session created on a disallowed model is brought back under the preset", async () => {
+  const h = enforcementHarness({ session: { id: "ses_new", model: { providerID: "opencode-go", id: "glm-5.4" } } })
+  const result = await h.run({ sessionID: "ses_new" })
+  assert.equal(result.changed, true)
+  assert.equal(result.previous, "opencode-go/glm-5.4")
+  assert.equal(h.switches.length, 1)
+  assert.match(h.notes[0].text, /hors des presets actifs/)
+})
+
+test("an allowed model is left untouched", async () => {
+  const h = enforcementHarness({
+    session: { id: "ses_new", model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
+  })
+  const result = await h.run({ sessionID: "ses_new" })
+  assert.deepEqual(result, {
+    changed: false,
+    reason: "allowed",
+    sessionID: "ses_new",
+    model: "opencode-go/deepseek-v4.1-flash",
+  })
+  assert.equal(h.switches.length, 0)
+})
+
+test("enforcement does nothing when no policy applies", async () => {
+  const h = enforcementHarness({ policy: { ...enforcementPolicy, enabled: false } })
+  const result = await h.run({ sessionID: "ses_new" })
+  assert.equal(result.reason, "policy-disabled")
+  assert.equal(h.switches.length, 0)
+})
+
+test("created-event payload is accepted from properties, data or the event itself", async () => {
+  for (const payload of [
+    { properties: { sessionID: "ses_new" } },
+    { data: { sessionID: "ses_new" } },
+    { sessionID: "ses_new" },
+  ]) {
+    const h = enforcementHarness()
+    const result = await h.run(payload)
+    assert.equal(result.sessionID, "ses_new")
+    assert.equal(h.switches.length, 1)
+  }
 })

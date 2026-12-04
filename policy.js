@@ -119,6 +119,18 @@ export function activeInstructions(policy) {
   return unique(policy.presets.flatMap((preset) => presetInstructions(preset)))
 }
 
+// First preset default that is actually in the union of allowed models.
+// Used when a session arrives without a model, or with a disallowed one.
+export function defaultModelRef(policy) {
+  const allowed = allowedModels(policy)
+  for (const preset of policy.presets) {
+    if (!preset.default || !allowed.includes(preset.default)) continue
+    const ref = parseModel(preset.default)
+    if (ref) return ref
+  }
+  return null
+}
+
 export function writeActive(directory, names, global = loadGlobal()) {
   const valid = unique(names).filter((name) => !!global.presets[name])
   const project = loadProject(directory)

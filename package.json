@@ -1,6 +1,6 @@
 {
   "name": "opencode-model-presets",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "OpenCode V2 plugin: per-conversation and per-project model presets with precepts, reasoned refusals and an optional Desktop panel",
   "license": "MIT",
@@ -14,7 +14,7 @@
     "./rpc": "./rpc.js",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
-  "files": ["index.js", "policy.js", "rpc.js", "src", "dist", "README.md", "LICENSE"],
+  "files": ["index.js", "policy.js", "enforce.js", "rpc.js", "src", "dist", "README.md", "LICENSE"],
   "scripts": {
     "test": "node --test test.mjs",
     "build": "vite build"

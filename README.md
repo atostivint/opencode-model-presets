@@ -22,6 +22,8 @@ Configure presets in `~/.config/opencode/model-presets.json`. An example is incl
 
 Several presets can be active at once. Allowed models and precepts are the union of the active presets. An explicit `model` passed to `subagent`, `task` or `team_spawn` is refused by an `execute.before` hook before the child session or teammate is created.
 
+Any session created without a model — for example from the Desktop UI — is switched to the active preset's `default` on `session.created`, and a session created with a model outside the preset is switched back as well. Nothing is posted into the session, so there is no synthetic-message noise across the several OpenCode processes that can load the plugin.
+
 ## Example global config
 
 ```json
