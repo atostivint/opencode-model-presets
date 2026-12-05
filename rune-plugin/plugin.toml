@@ -1,0 +1,6 @@
+id = "model-presets"
+name = "Model presets"
+version = "0.3.0"
+contract = "1.5"
+description = "Panneau natif Rune pour activer les presets de modèles et éditer leurs règles"
+entry = "init.js"

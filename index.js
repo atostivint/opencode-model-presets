@@ -5,6 +5,9 @@ import {
   addPresetModel,
   allowedModels,
   assertModelAllowed,
+  createPresetAt,
+  definitionsFor,
+  listPresetsFor,
   explicitModelRef,
   fullModel,
   instructionText,
@@ -12,7 +15,9 @@ import {
   loadGlobal,
   loadProject,
   parseModel,
+  pendingCards,
   policyFor,
+  PRESET_PERMISSION_ACTION,
   refusalMessage,
   removePresetModel,
   saveProject,
@@ -96,17 +101,52 @@ export default {
 
     const clearSessionOverride = async (sessionID) => {
       const session = await sessionFor(sessionID)
+      const definitions = sessionOverride(session)?.definitions
       await ctx.session.update({
         sessionID,
-        metadata: withSessionOverride(session?.metadata, null),
+        metadata: withSessionOverride(session?.metadata, definitions ? { definitions } : null),
       })
       return policyFor(directoryOf(session), loadGlobal(), null)
     }
 
-    const setProjectActive = (directory, names, enabled) => {
-      if (enabled) return writeActive(directory, names)
+    const setTemporary = async (sessionID, name, minutes) => {
+      const session = await sessionFor(sessionID)
+      const directory = directoryOf(session)
+      const global = loadGlobal()
+      const meta = sessionOverride(session)
+      const definitions = definitionsFor(directory, global, meta)
+      if (!definitions[name]) throw new Error("Preset inconnu : " + name)
+      const merged = { ...global, presets: definitions }
+      const current = policyFor(directory, merged, meta).names
+      const duration = Number(minutes) > 0 ? Number(minutes) : 5
+      const expiresAt = Date.now() + duration * 60000
+      const names = [...new Set([...current, name])]
+      await ctx.session.update({
+        sessionID,
+        metadata: withSessionOverride(session?.metadata, { presets: names, enabled: true, expiresAt }),
+      })
+      return expiresAt
+    }
+
+    const requestsFor = async (sessionID) => {
+      if (!sessionID) return []
+      const requests = await ctx.permission.list({ sessionID })
+      return pendingCards(requests)
+    }
+
+    const replyRequest = async (sessionID, requestID, decision) => {
+      if (!sessionID || !requestID) throw new Error("Demande introuvable.")
+      await ctx.permission.reply({
+        sessionID,
+        requestID,
+        decision: decision === "reject" ? "reject" : "once",
+      })
+    }
+
+    const setProjectActive = (directory, names, enabled, global = loadGlobal()) => {
+      if (enabled) return writeActive(directory, names, global)
       saveProject(directory, { ...loadProject(directory), enabled: false })
-      return policyFor(directory)
+      return policyFor(directory, global)
     }
 
     const unique = (values) => [...new Set(values.filter(Boolean))]
@@ -115,26 +155,58 @@ export default {
         list: async (input) => {
           const session = input.sessionID ? await sessionFor(input.sessionID) : null
           const directory = input.directory || directoryOf(session)
-          const base = policyFor(directory, loadGlobal(), null)
-          const effective = policyFor(directory, loadGlobal(), sessionOverride(session))
-          return {
+          const global = loadGlobal()
+          const merged = { ...global, presets: definitionsFor(directory, global, sessionOverride(session)) }
+          const base = policyFor(directory, merged, null)
+          const effective = policyFor(directory, merged, sessionOverride(session))
+          const result = {
             enabled: effective.enabled,
             active: effective.names,
             source: effective.source,
             projectActive: base.names,
-            presets: listPresets(),
+            presets: listPresetsFor(directory, global, sessionOverride(session)),
           }
+          if (effective.expiresAt) result.expiresAt = effective.expiresAt
+          return result
+        },
+        activateTemporary: async (input) => {
+          const expiresAt = await setTemporary(input.sessionID, input.name, input.minutes)
+          return { expiresAt }
+        },
+        pendingRequests: async (input) => ({ requests: await requestsFor(input.sessionID) }),
+        replyRequest: async (input) => {
+          await replyRequest(input.sessionID, input.requestID, input.decision)
+          return {}
+        },
+        createPreset: async (input) => {
+          const global = loadGlobal()
+          const session = input.sessionID ? await sessionFor(input.sessionID) : null
+          const directory = input.directory || directoryOf(session)
+          const result = createPresetAt(input.scope || "global", input.name, input, {
+            directory,
+            global,
+            sessionMeta: sessionOverride(session),
+          })
+          if (result.scope === "session") {
+            await ctx.session.update({
+              sessionID: input.sessionID,
+              metadata: withSessionOverride(session?.metadata, { definitions: result.definitions }),
+            })
+          }
+          return {}
         },
         activate: async (input) => {
           const global = loadGlobal()
-          if (!global.presets[input.name]) throw new Error("Preset inconnu : " + input.name)
           const scope = input.scope || (input.sessionID ? "session" : "project")
           const session = scope === "session" ? await sessionFor(input.sessionID) : null
           const directory = input.directory || directoryOf(session)
-          const current = policyFor(directory, global, sessionOverride(session)).names
+          const definitions = definitionsFor(directory, global, sessionOverride(session))
+          if (!definitions[input.name]) throw new Error("Preset inconnu : " + input.name)
+          const merged = { ...global, presets: definitions }
+          const current = policyFor(directory, merged, sessionOverride(session)).names
           const next = unique([...current, input.name])
           if (scope === "session") await setSessionActive(input.sessionID, next, true)
-          else setProjectActive(directory, next, true)
+          else setProjectActive(directory, next, true, merged)
           return {}
         },
         deactivate: async (input) => {
@@ -142,16 +214,18 @@ export default {
           const scope = input.scope || (input.sessionID ? "session" : "project")
           const session = scope === "session" ? await sessionFor(input.sessionID) : null
           const directory = input.directory || directoryOf(session)
+          const definitions = definitionsFor(directory, global, sessionOverride(session))
+          const merged = { ...global, presets: definitions }
           if (!input.name) {
             if (scope === "session") await setSessionActive(input.sessionID, [], false)
-            else setProjectActive(directory, [], false)
+            else setProjectActive(directory, [], false, merged)
             return {}
           }
-          if (!global.presets[input.name]) throw new Error("Preset inconnu : " + input.name)
-          const current = policyFor(directory, global, sessionOverride(session)).names
+          if (!definitions[input.name]) throw new Error("Preset inconnu : " + input.name)
+          const current = policyFor(directory, merged, sessionOverride(session)).names
           const next = current.filter((name) => name !== input.name)
           if (scope === "session") await setSessionActive(input.sessionID, next, next.length > 0)
-          else setProjectActive(directory, next, next.length > 0)
+          else setProjectActive(directory, next, next.length > 0, merged)
           return {}
         },
         inherit: async (input) => {
@@ -208,13 +282,14 @@ export default {
             const policy = await policyForSession(context.sessionID)
 
             if (input.action === "presets") {
+              const session = await sessionFor(context.sessionID)
               return {
                 content: JSON.stringify({
                   active: policy.names,
                   scope: policy.source,
                   projectActive: policy.projectNames,
                   enabled: policy.enabled,
-                  presets: listPresets(),
+                  presets: listPresetsFor(policy.directory, loadGlobal(), sessionOverride(session)),
                 }),
               }
             }
@@ -265,16 +340,68 @@ export default {
       })
     )
     registrations.push(
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: "preset_request",
+          description:
+            "Ask the user to approve a temporary activation of a model preset, like a dangerous command. " +
+            "Use it when a task needs a Pro preset; the approval is requested through OpenCode's permission prompt.",
+          input: {
+            type: "object",
+            properties: {
+              preset: { type: "string", description: "Preset à activer temporairement" },
+              minutes: { type: "number", description: "Durée en minutes (5 par défaut)" },
+            },
+            required: ["preset"],
+            additionalProperties: false,
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const session = await sessionFor(context.sessionID)
+            const directory = directoryOf(session)
+            const definitions = definitionsFor(directory, loadGlobal(), sessionOverride(session))
+            if (!definitions[input.preset]) throw new Error("Preset inconnu : " + input.preset)
+            const minutes = Number(input.minutes) > 0 ? Number(input.minutes) : 5
+            await ctx.permission.assert({
+              sessionID: context.sessionID,
+              action: PRESET_PERMISSION_ACTION,
+              resources: [input.preset],
+              save: [input.preset],
+              source:
+                context.messageID && context.id
+                  ? { type: "tool", messageID: context.messageID, id: context.id }
+                  : undefined,
+              metadata: {
+                preset: input.preset,
+                minutes,
+                requestedAt: Date.now(),
+                reason: "Activation temporaire du preset " + input.preset + " (" + minutes + " min)",
+              },
+            })
+            const expiresAt = await setTemporary(context.sessionID, input.preset, minutes)
+            return {
+              content:
+                "Preset " + input.preset + " activé jusqu'au " + new Date(expiresAt).toISOString() +
+                ". L'agent en cours peut finir ; aucun nouvel agent Pro après expiration.",
+            }
+          },
+        })
+      })
+    )
+    registrations.push(
       await ctx.command.transform((editor) => {
         editor.add({
           name: "preset",
           description:
-            "Conversation : /preset NOM, /preset off, /preset inherit. " +
+            "Conversation : /preset NOM, /preset off, /preset inherit, /preset temp NOM [minutes]. " +
+            "Demandes : /preset requests, /preset approve [id], /preset refuse [id]. " +
             "Projet : /preset project NOM, /preset project off. /preset pour lister.",
           execute: async ({ sessionID, prompt }) => {
             const global = loadGlobal()
             const session = await sessionFor(sessionID)
             const directory = directoryOf(session)
+            const definitions = definitionsFor(directory, global, sessionOverride(session))
+            const merged = { ...global, presets: definitions }
             const words = String(prompt.text || "").trim().split(" ").filter(Boolean)
 
             let scope = "session"
@@ -286,10 +413,57 @@ export default {
             const name = rest[0]
             const nl = String.fromCharCode(10)
 
+            if (words[0] === "requests" || words[0] === "request") {
+              const cards = await requestsFor(sessionID)
+              const lines = cards.length
+                ? cards.map((card) => card.id + "  " + card.preset + "  " + card.minutes + " min")
+                : ["(aucune demande en attente)"]
+              await ctx.session.synthetic({
+                sessionID,
+                text: "Demandes de preset en attente :" + nl + lines.join(nl) + nl +
+                  "/preset approve [id] ou /preset refuse [id].",
+              })
+              return
+            }
+
+            if (words[0] === "approve" || words[0] === "refuse" || words[0] === "reject") {
+              const cards = await requestsFor(sessionID)
+              const wanted = rest[1]
+              const card = wanted ? cards.find((c) => c.id === wanted || c.id.startsWith(wanted)) : cards[0]
+              if (!card) throw new Error("Aucune demande en attente" + (wanted ? " pour " + wanted : "") + ".")
+              await replyRequest(sessionID, card.id, words[0] === "approve" ? "once" : "reject")
+              await ctx.session.synthetic({
+                sessionID,
+                text:
+                  "Demande " + card.id + " (" + card.preset + ") " +
+                  (words[0] === "approve" ? "approuvée pour " + card.minutes + " min." : "refusée."),
+              })
+              return
+            }
+
+            if (words[0] === "temp") {
+              const target = words[1]
+              if (!target) throw new Error("Usage : /preset temp NOM [minutes]")
+              const minutes = Number(words[2]) > 0 ? Number(words[2]) : 5
+              const expiresAt = await setTemporary(sessionID, target, minutes)
+              await ctx.session.instructions.entry.put({
+                sessionID,
+                key: "model-policy",
+                value: instructionText(await policyForSession(sessionID)),
+              })
+              await ctx.session.synthetic({
+                sessionID,
+                text:
+                  "Preset " + target + " activé jusqu'au " + new Date(expiresAt).toISOString() +
+                  ". L'agent en cours peut finir ; aucun nouvel agent avec ces modèles après expiration.",
+              })
+              return
+            }
+
             if (!name || name === "?" || name === "list") {
-              const effective = policyFor(directory, global, sessionOverride(session))
-              const base = policyFor(directory, global, null)
-              const lines = listPresets(global).map((preset) => {
+              const effective = policyFor(directory, merged, sessionOverride(session))
+              const base = policyFor(directory, merged, null)
+              const lines = listPresetsFor(directory, global, sessionOverride(session)).map((preset) => {
                 const mark = effective.names.includes(preset.name) ? "*" : " "
                 const projectMark = base.names.includes(preset.name) ? "P" : " "
                 const precepts = preset.instructions.length ? " -- " + preset.instructions.join(" | ") : ""
@@ -317,20 +491,20 @@ export default {
                   : setProjectActive(directory, [], false)
               text = "Tous les presets sont desactives (" + scope + ")."
             } else {
-              if (!global.presets[name]) {
-                throw new Error("Preset inconnu : " + name + ". Disponibles : " + Object.keys(global.presets).join(", "))
+              if (!definitions[name]) {
+                throw new Error("Preset inconnu : " + name + ". Disponibles : " + Object.keys(definitions).join(", "))
               }
               const current =
                 scope === "session"
-                  ? policyFor(directory, global, sessionOverride(session)).names
-                  : policyFor(directory, global, null).names
+                  ? policyFor(directory, merged, sessionOverride(session)).names
+                  : policyFor(directory, merged, null).names
               const next = current.includes(name)
                 ? current.filter((n) => n !== name)
                 : unique([...current, name])
               policy =
                 scope === "session"
                   ? await setSessionActive(sessionID, next, next.length > 0)
-                  : setProjectActive(directory, next, next.length > 0)
+                  : setProjectActive(directory, next, next.length > 0, merged)
               text =
                 "Presets actifs (" + scope + ") : " + (policy.names.join(", ") || "(aucun)") + ". " +
                 "Modeles autorises : " + (allowedModels(policy).join(", ") || "(aucun)") + "."

@@ -7,6 +7,7 @@ export const GLOBAL_FILE =
   join(homedir(), ".config", "opencode", "model-presets.json")
 
 export const PROJECT_REL = join(".opencode", "model-preset.json")
+export const PROJECT_PRESETS_REL = join(".opencode", "model-presets.json")
 
 export function readJson(file) {
   if (!existsSync(file)) return null
@@ -80,12 +81,64 @@ export function activeNames(project, global) {
   return unique(names).filter((name) => !!global.presets[name])
 }
 
+export function definitionsFor(directory, global = loadGlobal(), sessionMeta = null) {
+  const project = readJson(join(directory, PROJECT_PRESETS_REL))
+  const local = project && project.presets && typeof project.presets === "object" ? project.presets : {}
+  const temporary = sessionMeta && sessionMeta.definitions && typeof sessionMeta.definitions === "object"
+    ? sessionMeta.definitions
+    : {}
+  return { ...global.presets, ...local, ...temporary }
+}
+
+function scopedGlobal(directory, global = loadGlobal(), sessionMeta = null) {
+  return { ...global, presets: definitionsFor(directory, global, sessionMeta) }
+}
+
+export function listPresetsFor(directory, global = loadGlobal(), sessionMeta = null) {
+  const sourceOf = (name) =>
+    sessionMeta && sessionMeta.definitions && sessionMeta.definitions[name]
+      ? "session"
+      : readJson(join(directory, PROJECT_PRESETS_REL))?.presets?.[name]
+        ? "project"
+        : "global"
+  return listPresets(scopedGlobal(directory, global, sessionMeta)).map((preset) => ({
+    ...preset,
+    scope: sourceOf(preset.name),
+  }))
+}
+
+export const PRESET_PERMISSION_ACTION = "preset.activate"
+
+// Native OpenCode permission requests are the single source of truth for
+// preset-request cards, so the CLI prompt and the Rune card cannot diverge.
+export function pendingCards(requests = []) {
+  return (Array.isArray(requests) ? requests : [])
+    .filter((request) => request && request.action === PRESET_PERMISSION_ACTION)
+    .map((request) => {
+      const meta = request.metadata || {}
+      const minutes = Number(meta.minutes)
+      return {
+        id: String(request.id || ""),
+        preset: String(meta.preset || (Array.isArray(request.resources) ? request.resources[0] : "") || ""),
+        minutes: minutes > 0 ? minutes : 5,
+        requested: Number(meta.requestedAt) || Date.now(),
+      }
+    })
+    .filter((card) => card.id)
+}
+
+export function isExpired(meta, now = Date.now()) {
+  return !!(meta && typeof meta.expiresAt === "number" && now >= meta.expiresAt)
+}
+
 export function policyFor(directory, global = loadGlobal(), sessionMeta = null) {
   const base = loadProject(directory)
-  const override = sessionMeta && typeof sessionMeta === "object" ? sessionMeta : null
+  const expired = isExpired(sessionMeta)
+  const override = sessionMeta && typeof sessionMeta === "object" && !expired ? sessionMeta : null
   const project = override ? { ...base, ...override } : base
-  const names = activeNames(project, global)
-  const presets = names.map((name) => global.presets[name])
+  const effective = scopedGlobal(directory, global, sessionMeta)
+  const names = activeNames(project, effective)
+  const presets = names.map((name) => effective.presets[name])
   return {
     names,
     name: names[0] || null,
@@ -94,7 +147,8 @@ export function policyFor(directory, global = loadGlobal(), sessionMeta = null) 
     project,
     directory,
     source: override ? "session" : base.preset || base.presets ? "project" : "default",
-    projectNames: activeNames(base, global),
+    projectNames: activeNames(base, effective),
+    expiresAt: expired ? null : sessionMeta?.expiresAt ?? null,
   }
 }
 
@@ -107,8 +161,33 @@ export function sessionOverride(session) {
 export function withSessionOverride(metadata, value) {
   const next = { ...(metadata || {}) }
   if (value === null) delete next.modelPresets
-  else next.modelPresets = value
+  else next.modelPresets = { ...(next.modelPresets || {}), ...value }
   return next
+}
+
+// `*` matches zero or more characters, `?` exactly one (same as OpenCode
+// permission patterns). A pattern without a wildcard is an exact model id.
+export function matchModel(pattern, model) {
+  const raw = String(pattern || "").trim()
+  const value = String(model || "").trim()
+  if (!raw || !value) return false
+  if (!/[*?]/.test(raw)) return raw === value
+  const source = raw
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".")
+  return new RegExp("^" + source + "$", "i").test(value)
+}
+
+export function isValidModelPattern(text) {
+  const raw = String(text || "").trim()
+  if (raw === "*") return true
+  const slash = raw.indexOf("/")
+  return slash > 0 && slash < raw.length - 1 && !raw.slice(slash + 1).includes("/")
+}
+
+export function isModelAllowed(policy, model) {
+  return allowedModels(policy).some((pattern) => matchModel(pattern, model))
 }
 
 export function allowedModels(policy) {
@@ -124,7 +203,7 @@ export function activeInstructions(policy) {
 export function defaultModelRef(policy) {
   const allowed = allowedModels(policy)
   for (const preset of policy.presets) {
-    if (!preset.default || !allowed.includes(preset.default)) continue
+    if (!preset.default || !allowed.some((pattern) => matchModel(pattern, preset.default))) continue
     const ref = parseModel(preset.default)
     if (ref) return ref
   }
@@ -197,7 +276,7 @@ export function explicitModelRef(input) {
 
 export function assertModelAllowed(policy, model) {
   if (!model || !policy.enabled) return
-  if (!allowedModels(policy).includes(model)) {
+  if (!isModelAllowed(policy, model)) {
     throw new Error(refusalMessage(policy, model))
   }
 }
@@ -212,32 +291,32 @@ export function refusalMessage(policy, model) {
   )
 }
 
-export function addPresetModel(name, model, global = loadGlobal()) {
+export function addPresetModel(name, model, global = loadGlobal(), file = GLOBAL_FILE) {
   const preset = global.presets[name]
   if (!preset) throw new Error("Preset inconnu : " + name)
-  if (!parseModel(model)) throw new Error("Modèle invalide, attendu provider/model : " + model)
+  if (!isValidModelPattern(model)) throw new Error("Modèle ou motif invalide, attendu provider/model ou * : " + model)
   preset.allow = Array.isArray(preset.allow) ? preset.allow : []
   if (!preset.allow.includes(model)) preset.allow.push(model)
-  saveGlobal(global)
+  saveGlobal(global, file)
   return preset.allow
 }
 
-export function removePresetModel(name, model, global = loadGlobal()) {
+export function removePresetModel(name, model, global = loadGlobal(), file = GLOBAL_FILE) {
   const preset = global.presets[name]
   if (!preset) throw new Error("Preset inconnu : " + name)
   preset.allow = Array.isArray(preset.allow) ? preset.allow.filter((m) => m !== model) : []
-  saveGlobal(global)
+  saveGlobal(global, file)
   return preset.allow
 }
 
-export function setPresetInstructions(name, text, global = loadGlobal()) {
+export function setPresetInstructions(name, text, global = loadGlobal(), file = GLOBAL_FILE) {
   const preset = global.presets[name]
   if (!preset) throw new Error("Preset inconnu : " + name)
   preset.instructions = String(text || "")
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
-  saveGlobal(global)
+  saveGlobal(global, file)
   return preset.instructions
 }
 
@@ -256,7 +335,49 @@ export function instructionText(policy) {
   }
   const models = allowedModels(policy)
   lines.push("Modèles autorisés : " + (models.length ? models.join(", ") : "(aucun)") + ".")
+  if (models.some((model) => /[*?]/.test(model))) {
+    lines.push("Les motifs avec * ou ? sont des jokers : tous les modèles correspondants sont autorisés, y compris les nouveaux.")
+  }
+  if (policy.expiresAt) {
+    lines.push(
+      "Activation temporaire jusqu'au " + new Date(policy.expiresAt).toISOString() +
+      " : l'agent en cours peut finir, aucun nouvel agent avec ces modèles après expiration."
+    )
+  }
   lines.push("Utilise l'outil model_select pour lister les presets ou changer de modèle.")
   if (policy.project?.reason) lines.push("Note : " + policy.project.reason)
   return lines.join("\n")
+}
+export function createPresetAt(scope, name, options = {}, context = {}) {
+  const key = String(name || "").trim()
+  if (!key) throw new Error("Nom de preset invalide.")
+  const preset = {
+    description: String(options.description || ""),
+    default: String(options.default || ""),
+    allow: Array.isArray(options.allow) ? unique(options.allow) : [],
+    instructions: Array.isArray(options.instructions) ? options.instructions.map(String) : [],
+  }
+  if (scope === "global") {
+    const global = context.global || loadGlobal()
+    if (global.presets[key]) throw new Error("Preset déjà existant : " + key)
+    global.presets[key] = preset
+    saveGlobal(global, context.globalFile || GLOBAL_FILE)
+    return { scope, name: key }
+  }
+  if (scope === "project") {
+    const file = join(context.directory, PROJECT_PRESETS_REL)
+    const data = readJson(file) || {}
+    const presets = data.presets && typeof data.presets === "object" ? data.presets : {}
+    if (presets[key]) throw new Error("Preset déjà existant dans ce projet : " + key)
+    presets[key] = preset
+    writeJson(file, { ...data, presets })
+    return { scope, name: key }
+  }
+  if (scope === "session") {
+    const definitions = { ...(context.sessionMeta && context.sessionMeta.definitions ? context.sessionMeta.definitions : {}) }
+    if (definitions[key]) throw new Error("Preset déjà existant dans cette conversation : " + key)
+    definitions[key] = preset
+    return { scope, name: key, definitions }
+  }
+  throw new Error("Portée inconnue : " + scope)
 }

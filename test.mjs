@@ -1,21 +1,32 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, readFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   activatePreset,
   activeInstructions,
+  addPresetModel,
   allowedModels,
   defaultModelRef,
   assertModelAllowed,
   deactivatePreset,
+  createPresetAt,
+  definitionsFor,
+  listPresetsFor,
+  isExpired,
+  isModelAllowed,
+  isValidModelPattern,
+  matchModel,
   explicitModelRef,
   fullModel,
   instructionText,
   listPresets,
+  loadGlobal,
   parseModel,
+  pendingCards,
   policyFor,
+  PRESET_PERMISSION_ACTION,
   refusalMessage,
   togglePreset,
 } from "./policy.js"
@@ -265,4 +276,113 @@ test("created-event payload is accepted from properties, data or the event itsel
     assert.equal(result.sessionID, "ses_new")
     assert.equal(h.switches.length, 1)
   }
+})
+function presetFixture() {
+  const dir = mkdtempSync(join(tmpdir(), "model-presets-scopes-"))
+  mkdirSync(join(dir, ".opencode"))
+  const globalFile = join(dir, "global.json")
+  writeFileSync(globalFile, JSON.stringify(global))
+  return { dir, globalFile, loaded: loadGlobal(globalFile) }
+}
+
+test("project and session definitions join the global presets", () => {
+  const { dir, loaded } = presetFixture()
+  writeFileSync(
+    join(dir, ".opencode", "model-presets.json"),
+    JSON.stringify({ presets: { projet: { allow: ["bc250/projet"], instructions: ["Local au projet."] } } })
+  )
+  const meta = { definitions: { temporaire: { allow: ["opencode/temporaire"] } } }
+  assert.deepEqual(Object.keys(definitionsFor(dir, loaded, meta)).sort(), ["gratuit", "pro", "projet", "temporaire"])
+  const listed = listPresetsFor(dir, loaded, meta)
+  assert.equal(listed.find((p) => p.name === "projet").scope, "project")
+  assert.equal(listed.find((p) => p.name === "temporaire").scope, "session")
+  writeFileSync(join(dir, ".opencode", "model-preset.json"), JSON.stringify({ presets: ["projet", "temporaire"] }))
+  const policy = policyFor(dir, loaded, meta)
+  assert.deepEqual(policy.names, ["projet", "temporaire"])
+  assert.deepEqual(allowedModels(policy), ["bc250/projet", "opencode/temporaire"])
+})
+
+test("createPresetAt writes to the chosen scope", () => {
+  const { dir, globalFile, loaded } = presetFixture()
+  createPresetAt("global", "nouveau", { description: "Global" }, { global: loaded, globalFile })
+  assert.ok(loadGlobal(globalFile).presets.nouveau)
+  createPresetAt("project", "local", { description: "Projet" }, { directory: dir })
+  const local = JSON.parse(readFileSync(join(dir, ".opencode", "model-presets.json"), "utf8"))
+  assert.equal(local.presets.local.description, "Projet")
+  const temporary = createPresetAt("session", "temp", {}, { sessionMeta: null })
+  assert.equal(temporary.scope, "session")
+  assert.ok(temporary.definitions.temp)
+  assert.throws(() => createPresetAt("global", "nouveau", {}, { global: loaded, globalFile }), /déjà existant/)
+})
+
+test("temporary activation expires for new agents but not for the running one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "model-presets-expiry-"))
+  const future = Date.now() + 60000
+  const active = policyFor(dir, global, { presets: ["pro"], enabled: true, expiresAt: future })
+  assert.deepEqual(active.names, ["pro"])
+  assert.equal(active.expiresAt, future)
+  assert.ok(!isExpired({ expiresAt: future }))
+
+  const expired = policyFor(dir, global, { presets: ["pro"], enabled: true, expiresAt: Date.now() - 1000 })
+  assert.deepEqual(expired.names, ["gratuit"])
+  assert.equal(expired.expiresAt, null)
+  assert.ok(isExpired({ expiresAt: Date.now() - 1000 }))
+  assert.throws(() => assertModelAllowed(expired, "opencode-go/gemini-4-argon"), /Refusé par la politique/)
+})
+
+test("wildcard patterns allow new models without listing them", () => {
+  const dir = mkdtempSync(join(tmpdir(), "model-presets-wildcard-"))
+  const wild = {
+    defaultPreset: "gratuit",
+    presets: {
+      gratuit: {
+        default: "opencode/hy4-flash-free",
+        allow: ["opencode/*-free", "opencode-go/*-free"],
+      },
+    },
+  }
+  const policy = policyFor(dir, wild)
+  assert.ok(matchModel("opencode/*-free", "opencode/hy4-flash-free"))
+  assert.ok(matchModel("opencode/*-free", "opencode/nouveau-modele-free"))
+  assert.ok(matchModel("opencode-go/?-free", "opencode-go/x-free"))
+  assert.ok(!matchModel("opencode/*-free", "opencode/deepseek-v4-pro"))
+  assert.ok(!matchModel("opencode/*-free", "opencode-go/hy4-flash-free"))
+  assert.ok(isModelAllowed(policy, "opencode/nouveau-modele-free"))
+  assert.ok(isModelAllowed(policy, "opencode-go/iceman-contributor-free"))
+  assert.ok(!isModelAllowed(policy, "opencode/deepseek-v4-pro"))
+  assert.deepEqual(defaultModelRef(policy), { providerID: "opencode", id: "hy4-flash-free" })
+  assert.doesNotThrow(() => assertModelAllowed(policy, "opencode/nouveau-modele-free"))
+  assert.throws(() => assertModelAllowed(policy, "opencode/deepseek-v4-pro"), /Refusé par la politique/)
+  assert.ok(instructionText(policy).includes("jokers"))
+})
+
+test("model patterns are validated and stored", () => {
+  const { globalFile, loaded } = presetFixture()
+  assert.ok(isValidModelPattern("opencode/*-free"))
+  assert.ok(isValidModelPattern("*"))
+  assert.ok(!isValidModelPattern("opencode"))
+  assert.ok(!isValidModelPattern("opencode/"))
+  const allow = addPresetModel("gratuit", "opencode/*-free", loaded, globalFile)
+  assert.ok(allow.includes("opencode/*-free"))
+  assert.deepEqual(loadGlobal(globalFile).presets.gratuit.allow, allow)
+  assert.throws(() => addPresetModel("gratuit", "sans-slash", loaded, globalFile), /invalide/)
+})
+
+test("pending preset cards come from native permission requests", () => {
+  const cards = pendingCards([
+    {
+      id: "perm-1",
+      action: PRESET_PERMISSION_ACTION,
+      resources: ["pro-mistral"],
+      metadata: { preset: "pro-mistral", minutes: 12, requestedAt: 1000 },
+    },
+    { id: "perm-2", action: "shell", resources: ["git status"] },
+    { id: "perm-3", action: PRESET_PERMISSION_ACTION, resources: ["pro-opencode"] },
+  ])
+  assert.deepEqual(cards, [
+    { id: "perm-1", preset: "pro-mistral", minutes: 12, requested: 1000 },
+    { id: "perm-3", preset: "pro-opencode", minutes: 5, requested: cards[1].requested },
+  ])
+  assert.ok(cards[1].requested > 0)
+  assert.deepEqual(pendingCards(null), [])
 })
