@@ -68,6 +68,8 @@ Les presets livrés : `gratuit` (modèles free), `opencode` (défaut : HY4 Flash
 
 Les presets Pro s'activent temporairement avec une durée en minutes (5 par défaut) depuis la page de réglages, avec `/preset temp NOM [minutes]`, ou via l'outil agent `preset_request` qui crée une demande d'approbation native (action `preset.activate`). À l'expiration, l'agent déjà lancé peut terminer ; aucun nouvel agent ni délégation ne peut utiliser ces modèles.
 
+Chaque demande porte explicitement le nom du preset concerné et la mention « approbation temporaire » : l'accord ne vaut que pour la session courante et expire après la durée choisie.
+
 La carte de demande utilise la même file de permissions natives pour tous les clients :
 - en ligne de commande, l'invite de permission d'OpenCode s'affiche ; `/preset requests` liste les demandes, `/preset approve [id]` accepte et `/preset refuse [id]` refuse (premier id ou préfixe correspondant si aucun id n'est donné) ;
 - dans Rune, une carte « Demandes en attente » avec les boutons Approuver / Refuser apparaît dans le popover de la pilule et dans la page de réglages ; elle se rafraîchit automatiquement.

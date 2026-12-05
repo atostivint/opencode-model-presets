@@ -130,7 +130,12 @@ export default {
 
     const requestsFor = async (sessionID) => {
       if (!sessionID) return []
-      const requests = await ctx.permission.list({ sessionID })
+      const result = await ctx.permission.list({ sessionID })
+      const requests = Array.isArray(result)
+        ? result
+        : Array.isArray(result && result.data)
+          ? result.data
+          : []
       return pendingCards(requests)
     }
 
@@ -344,8 +349,9 @@ export default {
         editor.add({
           name: "preset_request",
           description:
-            "Ask the user to approve a temporary activation of a model preset, like a dangerous command. " +
-            "Use it when a task needs a Pro preset; the approval is requested through OpenCode's permission prompt.",
+            "Ask the user for a temporary approval to activate a named model preset, like a dangerous command. " +
+            "The approval applies only to the current session and expires after the requested number of minutes; " +
+            "the current agent may finish, but no new agent or delegation may use the preset afterwards.",
           input: {
             type: "object",
             properties: {
@@ -375,14 +381,17 @@ export default {
                 preset: input.preset,
                 minutes,
                 requestedAt: Date.now(),
-                reason: "Activation temporaire du preset " + input.preset + " (" + minutes + " min)",
+                reason:
+                  "Approbation temporaire pour le preset " + input.preset + " (" + minutes + " min) : " +
+                  "l'agent en cours peut terminer, aucun nouvel agent avec ces modeles apres expiration.",
               },
             })
             const expiresAt = await setTemporary(context.sessionID, input.preset, minutes)
             return {
               content:
-                "Preset " + input.preset + " activé jusqu'au " + new Date(expiresAt).toISOString() +
-                ". L'agent en cours peut finir ; aucun nouvel agent Pro après expiration.",
+                "Approbation temporaire accordée pour le preset " + input.preset + " jusqu'au " +
+                new Date(expiresAt).toISOString() + ". L'agent en cours peut finir ; aucun nouvel agent " +
+                "n'utilisera ce preset après expiration.",
             }
           },
         })
@@ -416,7 +425,7 @@ export default {
             if (words[0] === "requests" || words[0] === "request") {
               const cards = await requestsFor(sessionID)
               const lines = cards.length
-                ? cards.map((card) => card.id + "  " + card.preset + "  " + card.minutes + " min")
+                ? cards.map((card) => card.id + "  " + card.preset + "  " + card.minutes + " min  (approbation temporaire pour ce preset)")
                 : ["(aucune demande en attente)"]
               await ctx.session.synthetic({
                 sessionID,
@@ -435,8 +444,9 @@ export default {
               await ctx.session.synthetic({
                 sessionID,
                 text:
-                  "Demande " + card.id + " (" + card.preset + ") " +
-                  (words[0] === "approve" ? "approuvée pour " + card.minutes + " min." : "refusée."),
+                  (words[0] === "approve"
+                    ? "Approbation temporaire accordée pour le preset " + card.preset + " (" + card.minutes + " min)."
+                    : "Approbation temporaire refusée pour le preset " + card.preset + "."),
               })
               return
             }

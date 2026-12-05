@@ -46,5 +46,6 @@
   "mp.refuse": "Refuser",
   "mp.refresh": "Rafraîchir",
   "mp.approved": "Demande approuvée",
-  "mp.refused": "Demande refusée"
+  "mp.refused": "Demande refusée",
+  "mp.temporaryNote": "Approbation temporaire pour le preset {preset} : l'agent en cours peut terminer, aucun nouvel agent n'utilisera ce preset après expiration."
 }

@@ -85,6 +85,34 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  async function nativeRequest(method, path, body) {
+    try {
+      const res = await Server.RequestAsync(method, path, body);
+      const json = res && res.json;
+      const data = json && json.data !== undefined ? json.data : json;
+      const error = res && res.ok ? "" : res && res.error ? res.error : json && json.message ? json.message : "";
+      return { ok: !!(res && res.ok), data, error: String(error) };
+    } catch (error) {
+      return { ok: false, data: null, error: String((error && error.message) || error) };
+    }
+  }
+
+  function pendingFromNative(requests) {
+    return (Array.isArray(requests) ? requests : [])
+      .filter((request) => request && request.action === "preset.activate")
+      .map((request) => {
+        const meta = request.metadata || {};
+        const minutes = Number(meta.minutes);
+        return {
+          id: String(request.id || ""),
+          preset: String(meta.preset || (Array.isArray(request.resources) ? request.resources[0] : "") || ""),
+          minutes: minutes > 0 ? minutes : 5,
+          requested: Number(meta.requestedAt) || 0,
+        };
+      })
+      .filter((card) => card.id);
+  }
+
   function ensure(props) {
     if (state.pinned) return;
     const routed = Sessions.Routed();
@@ -247,19 +275,25 @@ module.exports = plugin.defineWindow((ctx) => {
 
   async function loadPending() {
     if (!state.sessionID) return;
-    const result = await call("pendingRequests", { sessionID: state.sessionID });
-    if (!result.ok || !result.output) return;
-    const requests = Array.isArray(result.output.requests) ? result.output.requests : [];
+    // Read the native permission queue directly: this is the same server and
+    // session that shows the CLI/TUI prompt, so both UIs stay in sync.
+    const result = await nativeRequest("GET", "/api/session/" + encodeURIComponent(state.sessionID) + "/permission");
+    if (!result.ok) return;
+    const requests = pendingFromNative(result.data);
     state.requests = requests;
     changed.Fire();
   }
 
   function replyRequest(requestID, decision, successKey) {
-    act(
-      "replyRequest",
-      { sessionID: state.sessionID, requestID, decision },
-      successKey
-    ).then(() => loadPending());
+    if (!state.sessionID) return;
+    const path =
+      "/api/session/" + encodeURIComponent(state.sessionID) +
+      "/permission/" + encodeURIComponent(requestID) + "/reply";
+    nativeRequest("POST", path, { decision: decision }).then((result) => {
+      if (!result.ok) Toast.Error(say("error"), result.error);
+      else if (successKey) Toast.Success(say(successKey));
+      loadPending();
+    });
   }
 
   Sessions.RoutedChanged.Connect(() => {
@@ -325,6 +359,7 @@ module.exports = plugin.defineWindow((ctx) => {
         rows.push(
           ui.col(CARD, [
             ui.text(request.preset + " — " + request.minutes + " " + say("minutes"), NAME),
+            ui.text(say("temporaryNote").replace("{preset}", request.preset), DESC),
             ui.text("#" + String(request.id).slice(0, 12), SMALL),
             ui.row(ROW, [
               ui.button({
