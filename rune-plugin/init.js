@@ -51,6 +51,12 @@ module.exports = plugin.defineWindow((ctx) => {
     return I18n.T("mp." + key);
   }
 
+  function formatTime(ms) {
+    const date = new Date(ms);
+    const two = (value) => ("0" + value).slice(-2);
+    return two(date.getHours()) + ":" + two(date.getMinutes()) + ":" + two(date.getSeconds());
+  }
+
   function version() {
     return (
       changed.Version() + ":" + state.sessionID + ":" + state.directory + ":" +
@@ -351,7 +357,20 @@ module.exports = plugin.defineWindow((ctx) => {
   });
 
   function renderPending(view) {
-    const rows = [ui.text(say("requestsTitle"), TITLE)];
+    const rows = [
+      ui.row(ROW, [
+        ui.text(say("requestsTitle"), TITLE),
+        ui.button({
+          text: say("refresh"),
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => {
+            loadPending();
+            load();
+          }),
+        }),
+      ]),
+    ];
     const requests = state.requests || [];
     if (!requests.length) rows.push(ui.text(say("noRequests"), SMALL));
     else {
@@ -381,17 +400,6 @@ module.exports = plugin.defineWindow((ctx) => {
         );
       }
     }
-    rows.push(
-      ui.button({
-        text: say("refresh"),
-        size: "small",
-        variant: "ghost",
-        onPress: view.Handler(() => {
-          loadPending();
-          load();
-        }),
-      })
-    );
     return ui.col({ w: "full", gap: 6 }, rows);
   }
 
@@ -435,7 +443,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const active = activeNames();
     const summary = state.scope === "session" ? state.data && state.data.active : state.data && state.data.projectActive;
     const rows = [
-      ui.text(say("title"), TITLE),
       renderPending(view),
       ui.select({
         value: state.directory,
@@ -476,20 +483,24 @@ module.exports = plugin.defineWindow((ctx) => {
           }),
         }),
       ]),
-      ui.text(say("active") + ": " + (summary && summary.length ? summary.join(", ") : say("none")), LABEL),
+      ui.text(say("active") + ": " + (summary && summary.length ? summary.join(", ") : say("none")), {
+        size: 12,
+        color: "text-weak",
+        wrap: true,
+      }),
       ui.row(ROW, [
+        ui.text(say("minutes"), LABEL),
         ui.field({
           editor: durationEditor,
           placeholder: say("minutesPlaceholder"),
           size: "small",
         }),
-        ui.text(say("minutes"), LABEL),
       ]),
     ];
     if (state.expiresAt && state.expiresAt > Date.now()) {
       rows.push(
         ui.text(
-          say("expiresAt") + ": " + new Date(state.expiresAt).toLocaleTimeString(),
+          say("expiresAt") + ": " + formatTime(state.expiresAt),
           { size: 12, color: "text-interactive" }
         )
       );
@@ -517,26 +528,26 @@ module.exports = plugin.defineWindow((ctx) => {
         ];
         if (row.description) card.push(ui.text(row.description, DESC));
         card.push(
-          ui.button({
-            text: selected ? say("close") : say("edit"),
-            size: "small",
-            variant: "ghost",
-            onPress: view.Handler(() => {
-              state.selected = selected ? null : row.name;
-              editorFor = null;
-              syncEditors();
-              changed.Fire();
+          ui.row(ROW, [
+            ui.button({
+              text: selected ? say("close") : say("edit"),
+              size: "small",
+              variant: "ghost",
+              onPress: view.Handler(() => {
+                state.selected = selected ? null : row.name;
+                editorFor = null;
+                syncEditors();
+                changed.Fire();
+              }),
             }),
-          })
-        );
-        card.push(
-          ui.button({
-            text: say("activateTemporary"),
-            size: "small",
-            variant: "outline",
-            disabled: state.busy || !state.sessionID,
-            onPress: view.Handler(() => activateTemporary(row.name)),
-          })
+            ui.button({
+              text: say("activateTemporary"),
+              size: "small",
+              variant: "outline",
+              disabled: state.busy || !state.sessionID,
+              onPress: view.Handler(() => activateTemporary(row.name)),
+            }),
+          ])
         );
         if (selected) {
           card.push(ui.text(say("models") + " — " + row.name, LABEL));
